@@ -43,6 +43,8 @@
     .menu-list { display:grid; gap:10px; }
     .menu-list button { display:flex; justify-content:space-between; align-items:center; padding:0 16px; text-align:left; }
     .menu-list small { color:var(--muted); }
+    .sync-dot { display:inline-block; width:7px; height:7px; margin-right:7px; border-radius:50%; background:var(--line); }
+    .sync-dot.online { background:#5f8a68; }
     .field { margin-top:14px; }
     .field label { display:block; margin-bottom:7px; font-size:13px; font-weight:700; }
     .field input,.field select { width:100%; height:48px; padding:0 13px; border:1px solid var(--line); border-radius:12px; background:#fff; outline:none; }
@@ -98,9 +100,23 @@
       <div class="menu-list">
         <button id="menuTasks"><span>行动池</span><small>查看和添加</small></button>
         <button id="menuToday"><span>今日记录</span><small id="menuTodayCount">0 次</small></button>
+        <button id="openSync"><span>云端同步</span><small><i class="sync-dot" id="syncDot"></i><span id="syncText">未登录</span></small></button>
         <button id="exportJson"><span>导出 JSON</span><small>保存在本地</small></button>
       </div>
       <div class="modal-actions"><button data-close style="grid-column:1/-1">关闭</button></div>
+    </div>
+  </dialog>
+
+  <dialog id="syncDialog">
+    <div class="modal">
+      <h2>云端同步</h2>
+      <p id="syncIntro">登录同一个账号，让行动池和完成记录跟着你走。</p>
+      <form id="loginForm">
+        <div class="field"><label for="syncUsername">用户名</label><input id="syncUsername" autocomplete="username" required></div>
+        <div class="field"><label for="syncPassword">密码</label><input id="syncPassword" type="password" autocomplete="current-password" required></div>
+      </form>
+      <p id="syncMessage" aria-live="polite"></p>
+      <div class="modal-actions"><button type="button" data-close>关闭</button><button class="save" id="syncPrimary" type="button">登录并同步</button></div>
     </div>
   </dialog>
 
@@ -130,6 +146,7 @@
 
   <div class="toast" id="toast"></div>
 
+  <script src="https://static.cloudbase.net/cloudbase-js-sdk/latest/cloudbase.full.js"></script>
   <script>
     const defaults = [
       { id: "rest-breathe", title: "借两分钟给窗外", step: "找一处远景，看一会儿", note: "等光影移动一点，再回到眼前。", kind: "片刻", time: 2, energy: "low" },
@@ -205,6 +222,8 @@
     ];
 
     const dayKey = () => new Date().toLocaleDateString("sv-SE");
+    const CLOUD_ENV_ID = "huyang-tools-d7gk4un6ze1dde15e";
+    const CLOUD_APP_ID = "shixi";
     const state = {
       time: Number(localStorage.getItem("shixi-time") || 5),
       current: null,
@@ -216,6 +235,106 @@
     };
 
     const $ = id => document.getElementById(id);
+    let cloudApp = null, cloudAuth = null, cloudDb = null, cloudUser = null, syncTimer = null, syncing = false;
+
+    function initCloud() {
+      if (!window.cloudbase) return false;
+      cloudApp ||= window.cloudbase.init({ env:CLOUD_ENV_ID, region:"ap-shanghai" });
+      cloudAuth ||= typeof cloudApp.auth === "function" ? cloudApp.auth() : cloudApp.auth;
+      cloudDb ||= cloudApp.rdb();
+      return true;
+    }
+
+    function setSyncStatus(text, online = Boolean(cloudUser)) {
+      $("syncText").textContent = text;
+      $("syncDot").classList.toggle("online", online);
+    }
+
+    function mergeCloud(remote) {
+      if (!remote) return;
+      const custom = new Map([...(remote.custom || []), ...state.custom].map(item => [item.id, item]));
+      state.custom = [...custom.values()];
+      Object.entries(remote.history || {}).forEach(([date, records]) => {
+        const unique = new Map([...(records || []), ...(state.history[date] || [])].map(record => [[record.at, record.title, record.time].join("|"), record]));
+        state.history[date] = [...unique.values()].sort((a,b) => (a.at || 0) - (b.at || 0));
+      });
+    }
+
+    function persistCloudState() {
+      localStorage.setItem("shixi-time", state.time);
+      localStorage.setItem("shixi-custom", JSON.stringify(state.custom));
+      localStorage.setItem("shixi-history", JSON.stringify(state.history));
+    }
+
+    async function readCloud() {
+      const { data, error } = await cloudDb.from("sync_records").select("payload").eq("app_id", CLOUD_APP_ID).eq("record_id", "state").limit(1);
+      if (error) throw error;
+      return data?.[0]?.payload || null;
+    }
+
+    async function writeCloud() {
+      const { error } = await cloudDb.from("sync_records").upsert({
+        app_id:CLOUD_APP_ID, record_id:"state", record_type:"state",
+        payload:{ version:3, time:state.time, custom:state.custom, history:state.history },
+        client_updated_at:new Date().toISOString()
+      }, { onConflict:"user_id,app_id,record_id" });
+      if (error) throw error;
+    }
+
+    async function syncNow(quiet = false) {
+      if (!cloudUser || syncing || !navigator.onLine) return;
+      syncing = true;
+      if (!quiet) setSyncStatus("同步中…", true);
+      try {
+        mergeCloud(await readCloud());
+        persistCloudState();
+        updateToday();
+        await writeCloud();
+        setSyncStatus("已同步", true);
+        if (!quiet) $("syncMessage").textContent = "行动池与完成记录已经合并。";
+      } catch (error) {
+        setSyncStatus("同步失败", false);
+        if (!quiet) $("syncMessage").textContent = error?.message || String(error);
+      } finally { syncing = false; }
+    }
+
+    function scheduleSync() {
+      if (!cloudUser || syncing) return;
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => syncNow(true), 700);
+    }
+
+    async function refreshSession() {
+      if (!initCloud()) { setSyncStatus("云服务未加载", false); return; }
+      const { data } = await cloudAuth.getSession();
+      cloudUser = data?.session?.user || null;
+      if (cloudUser) { setSyncStatus("同步中…", true); await syncNow(true); }
+    }
+
+    function renderSync() {
+      $("loginForm").hidden = Boolean(cloudUser);
+      $("syncIntro").textContent = cloudUser ? "当前账号已登录，新记录会自动同步。" : "登录同一个账号，让行动池和完成记录跟着你走。";
+      $("syncPrimary").textContent = cloudUser ? "退出账号" : "登录并同步";
+    }
+
+    async function loginOrLogout() {
+      $("syncPrimary").disabled = true;
+      $("syncMessage").textContent = "";
+      try {
+        if (cloudUser) {
+          const { error } = await cloudAuth.signOut(); if (error) throw error;
+          cloudUser = null; setSyncStatus("未登录", false); renderSync(); return;
+        }
+        if (!initCloud()) throw new Error("云服务加载失败，请检查网络后重试。");
+        const username = $("syncUsername").value.trim(), password = $("syncPassword").value;
+        if (!username || !password) throw new Error("请填写用户名和密码。");
+        const { data, error } = await cloudAuth.signInWithPassword({ username, password }); if (error) throw error;
+        cloudUser = data?.user || data?.session?.user || true;
+        $("syncPassword").value = "";
+        await syncNow(); renderSync();
+      } catch (error) { $("syncMessage").textContent = error?.message || String(error); }
+      finally { $("syncPrimary").disabled = false; }
+    }
 
     function candidates() {
       const all = [...defaults, ...surprises, ...state.custom];
@@ -274,6 +393,7 @@
       state.history[key] ||= [];
       state.history[key].push({ title: state.current.title, time: state.current.time, at: Date.now() });
       localStorage.setItem("shixi-history", JSON.stringify(state.history));
+      scheduleSync();
       updateToday();
       toast("记下了。现在可以离开");
       choose(true);
@@ -307,6 +427,7 @@
         energy: $("newEnergy").value
       });
       localStorage.setItem("shixi-custom", JSON.stringify(state.custom));
+      scheduleSync();
       e.target.reset();
       renderTaskList();
       toast("已加入行动池");
@@ -322,6 +443,7 @@
       if (!e.target.dataset.time) return;
       state.time = Number(e.target.dataset.time);
       localStorage.setItem("shixi-time", state.time);
+      scheduleSync();
       $("currentTime").textContent = state.time;
       $("timeChoices").querySelectorAll("button").forEach(x => x.classList.toggle("active", Number(x.dataset.time) === state.time));
       $("timeDialog").close();
@@ -329,6 +451,9 @@
     });
     $("menuTasks").addEventListener("click", () => { $("menuDialog").close(); renderTaskList(); $("taskDialog").showModal(); });
     $("menuToday").addEventListener("click", () => { $("menuDialog").close(); updateToday(); $("todayDialog").showModal(); });
+    $("openSync").addEventListener("click", () => { $("menuDialog").close(); $("syncMessage").textContent = ""; renderSync(); $("syncDialog").showModal(); });
+    $("syncPrimary").addEventListener("click", loginOrLogout);
+    $("loginForm").addEventListener("submit", event => { event.preventDefault(); loginOrLogout(); });
     document.querySelectorAll("[data-close]").forEach(x => x.addEventListener("click", () => x.closest("dialog").close()));
     document.querySelectorAll("dialog").forEach(d => d.addEventListener("click", e => { if (e.target === d) d.close(); }));
 
@@ -357,6 +482,7 @@
     $("timeChoices").querySelectorAll("button").forEach(x => x.classList.toggle("active", Number(x.dataset.time) === state.time));
     updateToday();
     choose();
+    refreshSession();
   </script>
 </body>
 </html>
